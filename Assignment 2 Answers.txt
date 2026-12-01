@@ -1,0 +1,524 @@
+================================================================================
+BCS515C - UNIX SYSTEM PROGRAMMING
+ASSIGNMENT 2 - SOLUTIONS
+================================================================================
+
+--------------------------------------------------------------------------------
+QUESTION 1:
+Write a C program that reads command-line arguments and environment variables
+(getenv() / putenv()), dynamically allocates memory, sets/checks a resource
+limit using setrlimit() and getrlimit(), and uses setjmp() and longjmp() to
+recover to a safe checkpoint when an error condition occurs.
+--------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+#include <sys/resource.h>
+
+static jmp_buf env_checkpoint;
+
+void perform_task(int value) {
+    printf("Performing task with value: %d\n", value);
+    if (value < 0) {
+        printf("Error detected: negative value (%d)! Jumping back to safe checkpoint...\n", value);
+        longjmp(env_checkpoint, 1);
+    }
+    printf("Task completed successfully.\n");
+}
+
+int main(int argc, char *argv[]) {
+    /* 1. Read Command-Line Arguments */
+    printf("=== 1. Command-Line Arguments ===\n");
+    for (int i = 0; i < argc; i++) {
+        printf("argv[%d]: %s\n", i, argv[i]);
+    }
+    int input_val = (argc > 1) ? atoi(argv[1]) : -5; /* Default -5 triggers error */
+
+    /* 2. Environment Variables (getenv / putenv) */
+    printf("\n=== 2. Environment Variables ===\n");
+    char *user = getenv("USER");
+    printf("Current USER: %s\n", user ? user : "(not set)");
+
+    /* Note: putenv() takes a string that must persist (not a local stack array that goes out of scope) */
+    static char custom_env[] = "USP_MODE=ASSIGNMENT2";
+    if (putenv(custom_env) != 0) {
+        perror("putenv error");
+        exit(EXIT_FAILURE);
+    }
+    printf("Added USP_MODE: %s\n", getenv("USP_MODE"));
+
+    /* 3. Dynamic Memory Allocation */
+    printf("\n=== 3. Dynamic Memory Allocation ===\n");
+    size_t n = 5;
+    int *arr = (int *)malloc(n * sizeof(int));
+    if (arr == NULL) {
+        perror("malloc error");
+        exit(EXIT_FAILURE);
+    }
+    for (size_t i = 0; i < n; i++) {
+        arr[i] = (int)((i + 1) * 10);
+    }
+    printf("Allocated array elements: ");
+    for (size_t i = 0; i < n; i++) {
+        printf("%d ", arr[i]);
+    }
+    printf("\n");
+
+    /* 4. Resource Limits (getrlimit / setrlimit) */
+    printf("\n=== 4. Resource Limits (RLIMIT_NOFILE) ===\n");
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) < 0) {
+        perror("getrlimit error");
+        free(arr);
+        exit(EXIT_FAILURE);
+    }
+    printf("Before setrlimit -> Soft limit: %llu, Hard limit: %llu\n",
+           (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+
+    /* Lower soft limit safely (must be <= hard limit) */
+    if (rl.rlim_cur > 512) {
+        rl.rlim_cur = 512;
+        if (setrlimit(RLIMIT_NOFILE, &rl) < 0) {
+            perror("setrlimit error");
+        } else {
+            getrlimit(RLIMIT_NOFILE, &rl);
+            printf("After setrlimit  -> Soft limit: %llu, Hard limit: %llu\n",
+                   (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+        }
+    }
+
+    /* 5. Nonlocal Jump (setjmp / longjmp) for Error Recovery */
+    printf("\n=== 5. setjmp() / longjmp() Error Recovery ===\n");
+    if (setjmp(env_checkpoint) == 0) {
+        printf("Checkpoint established. Calling perform_task(%d)...\n", input_val);
+        perform_task(input_val);
+    } else {
+        printf("Recovered at safe checkpoint in main() after error condition!\n");
+    }
+
+    /* Clean up dynamically allocated memory */
+    free(arr);
+    printf("Memory freed. Program exiting cleanly.\n");
+    return 0;
+}
+
+/*
+ * Compilation & Execution:
+ *   gcc -o q1 q1.c
+ *   ./q1 -10      (Triggers longjmp recovery)
+ *   ./q1 25       (Normal execution)
+ */
+
+
+--------------------------------------------------------------------------------
+QUESTION 2:
+Write a C program that creates a child process using fork(), replaces the
+child's process image using an exec family function to execute a UNIX command,
+and makes the parent wait for and inspect the child's termination status using
+waitpid().
+--------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+void print_exit_status(int status) {
+    if (WIFEXITED(status)) {
+        printf("Child terminated normally, exit status = %d\n", WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        printf("Child terminated abnormally, signal number = %d%s\n",
+               WTERMSIG(status),
+#ifdef WCOREDUMP
+               WCOREDUMP(status) ? " (core file generated)" : ""
+#else
+               ""
+#endif
+        );
+    } else if (WIFSTOPPED(status)) {
+        printf("Child stopped, signal number = %d\n", WSTOPSIG(status));
+    }
+}
+
+int main(void) {
+    pid_t pid;
+    int status;
+
+    printf("Parent (PID: %ld) creating child process...\n", (long)getpid());
+
+    if ((pid = fork()) < 0) {
+        perror("fork error");
+        exit(EXIT_FAILURE);
+    } else if (pid == 0) {
+        /* Child Process */
+        printf("Child (PID: %ld, PPID: %ld) replacing image with 'ls -l'...\n",
+               (long)getpid(), (long)getppid());
+
+        /* Replace child process image using execlp (searches PATH) */
+        execlp("ls", "ls", "-l", (char *)NULL);
+
+        /* execlp only returns if an error occurs */
+        perror("execlp error");
+        _exit(127);
+    } else {
+        /* Parent Process */
+        printf("Parent waiting for child (PID: %ld)...\n", (long)pid);
+
+        if (waitpid(pid, &status, 0) < 0) {
+            perror("waitpid error");
+            exit(EXIT_FAILURE);
+        }
+
+        printf("Parent inspecting child termination status:\n");
+        print_exit_status(status);
+    }
+
+    return 0;
+}
+
+/*
+ * Compilation & Execution:
+ *   gcc -o q2 q2.c
+ *   ./q2
+ */
+
+
+--------------------------------------------------------------------------------
+QUESTION 3:
+Analyze the behavioral differences between fork and vfork, and explain how race
+conditions can occur between parent and child processes after fork. Illustrate
+your analysis with a scenario and show how synchronization mechanisms or waitpid
+resolve the race condition.
+--------------------------------------------------------------------------------
+
+1. BEHAVIORAL DIFFERENCES BETWEEN fork() AND vfork()
+----------------------------------------------------
+Although fork() and vfork() share the same calling sequence and return values
+(0 in the child, child's PID in the parent, -1 on error), their internal
+semantics differ significantly:
+
+a) Address Space Handling:
+   - fork(): Creates a child process with its own separate copy of the parent's
+     data segment, heap, and stack (modern systems use Copy-on-Write / COW to
+     avoid unnecessary copying until a write occurs). Both share the read-only
+     text segment. Modifying variables in the child does NOT affect the parent.
+   - vfork(): Does NOT copy the parent's address space. Instead, the child
+     executes directly inside the parent's address space until it calls exec()
+     or _exit(). Modifying any variable (other than the PID return variable) in
+     the child modifies the parent's memory and can lead to undefined behavior.
+
+b) Execution Order:
+   - fork(): The execution order of parent and child is indeterminate and
+     depends on the kernel's CPU scheduling algorithm. Either may run first.
+   - vfork(): Guarantees that the child runs first. The kernel suspends the
+     parent process until the child calls exec() or _exit().
+
+c) Termination & Function Calls:
+   - fork(): The child can safely call exit(), return from main(), or invoke
+     any functions.
+   - vfork(): The child must NOT return from the current function or call exit()
+     (which flushes/closes standard I/O streams shared with the parent). It must
+     call _exit() or an exec family function.
+
+d) Portability / Standardization:
+   - fork(): Standard POSIX.1 interface; preferred for all portable programs.
+   - vfork(): Originated in 2.9BSD for performance before COW existed. It was
+     marked obsolescent in SUSv3 and removed in SUSv4.
+
+
+2. HOW RACE CONDITIONS OCCUR AFTER fork()
+-----------------------------------------
+A race condition occurs when multiple processes access or depend on shared
+resources (such as standard output, files, or process states) and the final
+outcome depends on the unpredictable order in which the kernel schedules them.
+
+After fork(), we cannot predict whether the parent or the child will execute
+first, nor how long each will run before being preempted by the scheduler.
+If the program logic implicitly assumes one process finishes an action before
+the other starts, a race condition occurs.
+
+
+3. SCENARIO ILLUSTRATING A RACE CONDITION
+-----------------------------------------
+Consider a program where both the parent and child write strings character-by-
+character to unbuffered standard output (stdout):
+
+    void charatatime(char *str) {
+        char *ptr;
+        int c;
+        setbuf(stdout, NULL); /* unbuffered stdout */
+        for (ptr = str; (c = *ptr++) != 0; )
+            putc(c, stdout);
+    }
+
+    int main(void) {
+        pid_t pid = fork();
+        if (pid == 0)
+            charatatime("output from child\n");
+        else
+            charatatime("output from parent\n");
+        exit(0);
+    }
+
+Because stdout is unbuffered, every character triggers a write system call,
+giving the kernel frequent opportunities to switch between parent and child.
+Possible corrupted output:
+    ooutput from child
+    utput from parent
+
+
+4. RESOLVING THE RACE CONDITION
+-------------------------------
+Method A: Using waitpid() (When parent can wait for child to finish)
+If the parent simply needs to wait until the child completes its work before
+proceeding, calling waitpid() guarantees deterministic ordering:
+
+    if ((pid = fork()) == 0) {
+        charatatime("output from child\n");
+        _exit(0);
+    } else {
+        waitpid(pid, NULL, 0); /* Parent blocks until child finishes */
+        charatatime("output from parent\n");
+    }
+
+Method B: Using Synchronization Mechanisms (Signals or Pipes)
+When both parent and child must continue running concurrently after an ordered
+step (so waitpid() cannot be used), explicit IPC synchronization such as
+signals (TELL_WAIT / TELL_CHILD / WAIT_PARENT using SIGUSR1/SIGUSR2 and
+sigsuspend) or two pipes is used:
+
+    TELL_WAIT();
+    if ((pid = fork()) == 0) {
+        WAIT_PARENT(); /* Child waits until parent signals completion */
+        charatatime("output from child\n");
+    } else {
+        charatatime("output from parent\n");
+        TELL_CHILD(pid); /* Parent notifies child */
+    }
+
+This eliminates busy-waiting (polling) and guarantees clean, non-interleaved
+output:
+    output from parent
+    output from child
+
+
+--------------------------------------------------------------------------------
+QUESTION 4:
+Write a C program using sigaction and signal sets (sigemptyset, sigaddset,
+sigprocmask) to block SIGINT during a critical section, inspect pending signals
+using sigpending, and safely handle SIGALRM set via alarm or nanosleep.
+--------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <signal.h>
+#include <time.h>
+#include <errno.h>
+
+static volatile sig_atomic_t alarm_triggered = 0;
+static volatile sig_atomic_t int_caught = 0;
+
+static void sig_alrm_handler(int signo) {
+    (void)signo;
+    alarm_triggered = 1;
+}
+
+static void sig_int_handler(int signo) {
+    (void)signo;
+    int_caught = 1;
+}
+
+int main(void) {
+    struct sigaction sa_int, sa_alrm;
+    sigset_t newmask, oldmask, pendmask;
+
+    /* 1. Install SIGINT handler using sigaction */
+    sa_int.sa_handler = sig_int_handler;
+    sigemptyset(&sa_int.sa_mask);
+    sa_int.sa_flags = 0;
+    if (sigaction(SIGINT, &sa_int, NULL) < 0) {
+        perror("sigaction SIGINT error");
+        exit(EXIT_FAILURE);
+    }
+
+    /* 2. Install SIGALRM handler using sigaction */
+    sa_alrm.sa_handler = sig_alrm_handler;
+    sigemptyset(&sa_alrm.sa_mask);
+    sa_alrm.sa_flags = 0;
+    if (sigaction(SIGALRM, &sa_alrm, NULL) < 0) {
+        perror("sigaction SIGALRM error");
+        exit(EXIT_FAILURE);
+    }
+
+    /* 3. Block SIGINT before entering critical section */
+    sigemptyset(&newmask);
+    sigaddset(&newmask, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &newmask, &oldmask) < 0) {
+        perror("sigprocmask SIG_BLOCK error");
+        exit(EXIT_FAILURE);
+    }
+
+    printf("Entered critical section (SIGINT is blocked).\n");
+    printf("Press Ctrl+C within the next 5 seconds to test pending SIGINT...\n");
+
+    /* 4. Set an alarm for 5 seconds and sleep using nanosleep() */
+    alarm(5);
+    struct timespec req = {5, 0}, rem;
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        if (alarm_triggered) {
+            printf("SIGALRM caught safely! Exiting sleep.\n");
+            break;
+        }
+        req = rem;
+    }
+
+    /* 5. Inspect pending signals using sigpending() */
+    if (sigpending(&pendmask) < 0) {
+        perror("sigpending error");
+        exit(EXIT_FAILURE);
+    }
+    if (sigismember(&pendmask, SIGINT)) {
+        printf("SIGINT is currently PENDING.\n");
+    } else {
+        printf("SIGINT is NOT pending.\n");
+    }
+
+    /* 6. Unblock SIGINT by restoring old signal mask */
+    printf("Leaving critical section and unblocking SIGINT...\n");
+    if (sigprocmask(SIG_SETMASK, &oldmask, NULL) < 0) {
+        perror("sigprocmask SIG_SETMASK error");
+        exit(EXIT_FAILURE);
+    }
+
+    if (int_caught) {
+        printf("Pending SIGINT was delivered and handled safely!\n");
+    }
+
+    printf("Program completed.\n");
+    return 0;
+}
+
+/*
+ * Compilation & Execution:
+ *   gcc -o q4 q4.c
+ *   ./q4
+ *   (Press Ctrl+C during the 5-second window to observe pending SIGINT delivery)
+ */
+
+
+--------------------------------------------------------------------------------
+QUESTION 5:
+Write a C program that transforms a normal process into a UNIX daemon following
+standard daemon coding rules (forking, detaching from the controlling terminal
+with setsid(), changing working directory, resetting file mode creation mask,
+and closing unneeded descriptors) and logs status/error messages using system
+error logging.
+--------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <syslog.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+
+void daemonize(const char *cmd) {
+    int i, fd0, fd1, fd2;
+    pid_t pid;
+    struct rlimit rl;
+    struct sigaction sa;
+
+    /* Rule 1: Clear file mode creation mask */
+    umask(0);
+
+    /* Get maximum number of file descriptors */
+    if (getrlimit(RLIMIT_NOFILE, &rl) < 0) {
+        perror("can't get file limit");
+        exit(EXIT_FAILURE);
+    }
+
+    /* Rule 2: Call fork() and have parent exit */
+    if ((pid = fork()) < 0) {
+        perror("can't fork");
+        exit(EXIT_FAILURE);
+    } else if (pid != 0) { /* parent */
+        exit(EXIT_SUCCESS);
+    }
+
+    /* Rule 3: Become a session leader to lose controlling TTY */
+    if (setsid() < 0) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Ensure future opens won't allocate controlling TTYs (ignore SIGHUP & second fork) */
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGHUP, &sa, NULL) < 0) {
+        exit(EXIT_FAILURE);
+    }
+    if ((pid = fork()) < 0) {
+        exit(EXIT_FAILURE);
+    } else if (pid != 0) { /* parent */
+        exit(EXIT_SUCCESS);
+    }
+
+    /* Rule 4: Change current working directory to root */
+    if (chdir("/") < 0) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Rule 5: Close all open file descriptors */
+    if (rl.rlim_max == RLIM_INFINITY) {
+        rl.rlim_max = 1024;
+    }
+    for (i = 0; i < (int)rl.rlim_max; i++) {
+        close(i);
+    }
+
+    /* Rule 6: Attach file descriptors 0, 1, and 2 to /dev/null */
+    fd0 = open("/dev/null", O_RDWR);
+    fd1 = dup(0);
+    fd2 = dup(0);
+
+    /* Initialize the system log */
+    openlog(cmd, LOG_CONS | LOG_PID, LOG_DAEMON);
+    if (fd0 != 0 || fd1 != 1 || fd2 != 2) {
+        syslog(LOG_ERR, "unexpected file descriptors %d %d %d", fd0, fd1, fd2);
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(void) {
+    daemonize("my_usp_daemon");
+
+    syslog(LOG_INFO, "Daemon started successfully (PID: %ld).", (long)getpid());
+
+    /* Main daemon work loop */
+    for (int count = 1; count <= 3; count++) {
+        syslog(LOG_INFO, "Daemon heartbeat %d...", count);
+        sleep(10);
+    }
+
+    syslog(LOG_INFO, "Daemon shutting down cleanly.");
+    closelog();
+    return 0;
+}
+
+/*
+ * Compilation & Execution:
+ *   gcc -o q5 q5.c
+ *   ./q5
+ *
+ * Verify running daemon:
+ *   ps -efj | grep q5
+ *
+ * View syslog messages (Linux):
+ *   tail -f /var/log/syslog   (or: journalctl -t my_usp_daemon)
+ */
